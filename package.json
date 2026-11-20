@@ -1,0 +1,7 @@
+{
+  "name": "notion-ig-feed-widget",
+  "private": true,
+  "version": "1.0.0",
+  "license": "MIT",
+  "engines": { "node": "22.x" }
+}
