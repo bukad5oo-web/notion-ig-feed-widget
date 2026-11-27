@@ -15,6 +15,7 @@ function cfg() {
     thumbProp: env("THUMB_PROP", "썸네일"),
     statusProp: env("STATUS_PROP", "상태"),
     captionProp: env("CAPTION_PROP", "캡션"),
+    profileDbId: extractId(env("PROFILE_DB_ID")), // 프로필·하이라이트를 저장하는 노션 DB (선택)
     reviewProp: env("REVIEW_PROP", "피드백"), // 승인 결과를 기록할 속성 (상태 속성과 별도)
     platformProp: env("PLATFORM_PROP", "플랫폼"),
     platformValues: env("PLATFORM_VALUES") // 예: "Instagram" 또는 "IG,IG&TikTok" (비우면 전체)
@@ -142,6 +143,103 @@ async function review(c, input) {
   return { ok: true, feedback: fb?.status?.name || fb?.select?.name || value, feedbackColor: fb?.status?.color || fb?.select?.color || "default" };
 }
 
+// ---------- 프로필 (노션 "위젯 프로필" DB) ----------
+// 속성: 이름(제목) · 구분(선택: 프로필 / 하이라이트) · 사진(파일과 미디어) · 계정명(텍스트) · 소개(텍스트) · 순서(숫자)
+const PF = { kind: "구분", photo: "사진", handle: "계정명", bio: "소개", order: "순서", profile: "프로필", highlight: "하이라이트" };
+
+async function profileRows(c) {
+  const db = await notion(`databases/${c.profileDbId}`, c);
+  const props = db.properties || {};
+  const titleProp = Object.keys(props).find((k) => props[k].type === "title");
+  if (!props[PF.kind] || props[PF.kind].type !== "select") throw new Error(`위젯 프로필 DB에 '${PF.kind}' 속성(선택 유형)이 없어요.`);
+  const body = { page_size: 50 };
+  if (props[PF.order]?.type === "number") body.sorts = [{ property: PF.order, direction: "ascending" }];
+  const r = await notion(`databases/${c.profileDbId}/query`, c, body);
+  return { props, titleProp, rows: r.results };
+}
+
+async function loadProfile(c) {
+  const { titleProp, rows } = await profileRows(c);
+  const kindOf = (p) => p.properties?.[PF.kind]?.select?.name || "";
+  const out = { highlights: [] };
+  for (const p of rows) {
+    const pr = p.properties || {};
+    const photo = fileUrl((pr[PF.photo]?.files || [])[0]);
+    if (kindOf(p) === PF.profile && !out.rowId) {
+      out.rowId = p.id.replace(/-/g, "");
+      out.name = plain(pr[titleProp]?.title);
+      out.handle = plain(pr[PF.handle]?.rich_text);
+      out.bio = plain(pr[PF.bio]?.rich_text);
+      out.avatar = photo;
+    } else if (kindOf(p) === PF.highlight && out.highlights.length < 5) {
+      out.highlights.push({ id: p.id.replace(/-/g, ""), label: plain(pr[titleProp]?.title), url: photo });
+    }
+  }
+  return out;
+}
+
+async function uploadImage(c, dataUrl, name) {
+  const m = String(dataUrl).match(/^data:(image\/(?:jpeg|png|webp|gif));base64,([A-Za-z0-9+/=]+)$/);
+  if (!m) throw new Error("이미지 형식을 읽지 못했어요.");
+  const buf = Buffer.from(m[2], "base64");
+  if (buf.length > 3.5 * 1024 * 1024) throw new Error("이미지가 너무 커요. 더 작은 사진을 골라주세요.");
+  const ext = m[1].split("/")[1].replace("jpeg", "jpg");
+  const filename = `${name}.${ext}`;
+  const fu = await notion("file_uploads", c, { mode: "single_part", filename, content_type: m[1] });
+  const fd = new FormData();
+  fd.append("file", new Blob([buf], { type: m[1] }), filename);
+  const r = await fetch(`https://api.notion.com/v1/file_uploads/${fu.id}/send`, {
+    method: "POST", headers: { Authorization: `Bearer ${c.token}`, "Notion-Version": NOTION_VERSION }, body: fd,
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.message || `이미지 업로드 실패 (${r.status})`);
+  return [{ type: "file_upload", file_upload: { id: fu.id }, name: filename }];
+}
+
+const rt = (v) => [{ text: { content: String(v || "").slice(0, 1900) } }];
+
+async function saveProfile(c, input) {
+  if (!c.profileDbId) throw new Error("PROFILE_DB_ID 환경 변수가 비어 있어요.");
+  const { props, titleProp, rows } = await profileRows(c);
+  const kindOf = (p) => p.properties?.[PF.kind]?.select?.name || "";
+  const profileRow = rows.find((p) => kindOf(p) === PF.profile);
+  const hlRows = new Map(rows.filter((p) => kindOf(p) === PF.highlight).map((p) => [p.id.replace(/-/g, ""), p]));
+  const has = (k, t) => props[k]?.type === t;
+
+  // 프로필
+  const P = {
+    [titleProp]: { title: rt(String(input.name || "").slice(0, 60)) },
+    [PF.kind]: { select: { name: PF.profile } },
+  };
+  if (has(PF.handle, "rich_text")) P[PF.handle] = { rich_text: rt(String(input.handle || "").slice(0, 40)) };
+  if (has(PF.bio, "rich_text")) P[PF.bio] = { rich_text: rt(String(input.bio || "").slice(0, 300)) };
+  if (has(PF.photo, "files")) {
+    if (input.avatar) P[PF.photo] = { files: await uploadImage(c, input.avatar, "profile") };
+    else if (input.removeAvatar) P[PF.photo] = { files: [] };
+  }
+  if (profileRow) await notion(`pages/${profileRow.id}`, c, { properties: P }, "PATCH");
+  else await notion("pages", c, { parent: { database_id: c.profileDbId }, properties: P });
+
+  // 하이라이트 (최대 5개)
+  const list = Array.isArray(input.highlights) ? input.highlights.slice(0, 5) : [];
+  const keep = new Set();
+  for (let i = 0; i < list.length; i++) {
+    const h = list[i];
+    const id = extractId(h.id);
+    if (id && !hlRows.has(id)) throw new Error("이 프로필 DB의 하이라이트가 아니에요.");
+    const H = {
+      [titleProp]: { title: rt(String(h.label || "").slice(0, 30)) },
+      [PF.kind]: { select: { name: PF.highlight } },
+    };
+    if (has(PF.order, "number")) H[PF.order] = { number: i + 1 };
+    if (has(PF.photo, "files") && h.image) H[PF.photo] = { files: await uploadImage(c, h.image, `highlight-${i + 1}`) };
+    if (id) { keep.add(id); await notion(`pages/${id}`, c, { properties: H }, "PATCH"); }
+    else await notion("pages", c, { parent: { database_id: c.profileDbId }, properties: H });
+  }
+  for (const [id] of hlRows) if (!keep.has(id)) await notion(`pages/${id}`, c, { archived: true }, "PATCH");
+  return { ok: true };
+}
+
 // ---------- 화면 ----------
 const esc = (s) =>
   String(s).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
@@ -158,7 +256,7 @@ function markHtml(c, p) {
 }
 
 function render(c, posts, error, mode, key) {
-  const hl = c.highlights
+  const hl = c.hlList || c.highlights
     .split(",").map((s) => s.trim()).filter(Boolean)
     .map((s) => { const [label, url] = s.split("|"); return { label: label || "", url: url || "" }; });
 
@@ -182,7 +280,9 @@ function render(c, posts, error, mode, key) {
   }).join("");
 
   const data = JSON.stringify(posts).replace(/</g, "\\u003c");
-  const conf = JSON.stringify({ mode, key, handle: c.handle, avatar: c.avatar, approved: c.approvedValue, changes: c.changesValue, statusLabel: c.statusProp, reviewLabel: c.reviewProp, dot: DOT }).replace(/</g, "\\u003c");
+  const conf = JSON.stringify({ mode, key, handle: c.handle, avatar: c.avatar, approved: c.approvedValue, changes: c.changesValue, statusLabel: c.statusProp, reviewLabel: c.reviewProp, dot: DOT,
+    canEdit: mode === "review" && !!c.profileDbId, profileError: c.profileError || "",
+    profile: { handle: c.handle, name: c.name, bio: c.bio.replace(/\\n/g, "\n"), avatar: c.avatar, highlights: c.hlList || [] } }).replace(/</g, "\\u003c");
 
   return `<!doctype html>
 <html lang="ko"><head>
@@ -270,10 +370,25 @@ function render(c, posts, error, mode, key) {
   .fb textarea{width:100%;min-height:72px;border:1px solid var(--line);background:var(--bg);color:var(--fg);border-radius:6px;padding:8px 9px;font:inherit;font-size:13px;resize:vertical;margin-bottom:8px}
   .toast{position:fixed;left:50%;top:20px;transform:translateX(-50%);background:#191919;color:#fff;padding:9px 14px;border-radius:8px;font-size:12px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:20;max-width:90vw}
   .toast.on{opacity:1}
+  /* 프로필 편집 */
+  .pe{background:var(--card);color:var(--fg);width:100%;max-width:400px;max-height:calc(100vh - 32px);border-radius:12px;overflow:hidden;display:flex;flex-direction:column;box-shadow:0 10px 40px rgba(0,0,0,.35)}
+  .pe .body{padding:14px 16px;overflow-y:auto}
+  .pe h3{margin:0;font-size:14px;flex:1}
+  .pe label{display:block;font-size:11px;font-weight:700;color:var(--muted);letter-spacing:.04em;margin:14px 0 6px}
+  .pe input[type=text],.pe textarea{width:100%;border:1px solid var(--line);background:var(--bg);color:var(--fg);border-radius:6px;padding:7px 9px;font:inherit;font-size:13px}
+  .pe textarea{min-height:60px;resize:vertical}
+  .pe .row{display:flex;gap:10px;align-items:center}
+  .pe .circ{width:48px;height:48px;border-radius:50%;background:var(--tile);border:2px solid var(--line);object-fit:cover;flex:none;display:block}
+  .pe .sm{border:1px solid var(--line);background:var(--bg);color:var(--fg);border-radius:6px;padding:6px 9px;font-size:11px;font-weight:600;cursor:pointer;flex:none}
+  .pe .hlrow{margin-bottom:8px}
+  .pe .hlrow input{flex:1;min-width:0}
+  .pe .note{font-size:11px;color:var(--muted);margin-top:4px}
+  .pe .foot{border-top:1px solid var(--line);padding:10px 16px 12px;flex:none}
+  .pe .perr{color:#d44c47;font-size:12px;margin-top:8px}
 </style></head>
 <body><div class="wrap">
   <div class="top"><span class="handle">${esc(c.handle)}</span>
-    <span>${mode === "review" ? `<span class="mode">검토 모드</span>` : ""}<button class="pill" onclick="this.textContent='LOADING…';location.reload()">↻ REFRESH</button></span></div>
+    <span>${mode === "review" ? `<span class="mode">검토 모드</span>` : ""}${mode === "review" && c.profileDbId ? `<button class="pill" id="editBtn">✏️ 프로필</button> ` : ""}<button class="pill" onclick="this.textContent='LOADING…';location.reload()">↻ REFRESH</button></span></div>
   <div class="profile">
     ${c.avatar ? `<img class="avatar" src="${esc(c.avatar)}" alt="">` : `<div class="avatar"></div>`}
     <div><div class="name">${esc(c.name)}</div><div class="bio">${esc(c.bio.replace(/\\n/g, "\n"))}</div></div>
@@ -309,6 +424,26 @@ function render(c, posts, error, mode, key) {
     </div>
   </div>
 </div>
+<div class="ov" id="peov">
+  <div class="pe" role="dialog" aria-modal="true">
+    <div class="ph"><h3>프로필 편집</h3><button class="x" id="pex" aria-label="닫기">×</button></div>
+    <div class="body">
+      <p class="note" style="margin:0">저장하면 노션 '위젯 프로필' DB에 기록되고, 이 위젯을 보는 모든 사람에게 같은 프로필이 보여요.</p>
+      <label>프로필 사진</label>
+      <div class="row"><img class="circ" id="peAv" alt=""><button class="sm" id="peAvPick">사진 선택</button><button class="sm" id="peAvDel">삭제</button></div>
+      <label>계정명</label><input type="text" id="peHandle" maxlength="40" placeholder="@my.brand">
+      <label>이름</label><input type="text" id="peName" maxlength="60" placeholder="My Brand">
+      <label>소개글</label><textarea id="peBio" maxlength="300" placeholder="줄바꿈도 그대로 보여요"></textarea>
+      <label>하이라이트 (최대 5개)</label>
+      <div id="peHls"></div>
+      <button class="sm" id="peAdd">+ 하이라이트 추가</button>
+      <p class="note">보여주기용이라 눌러도 열리지 않아요. 정사각형 사진이 잘 어울려요.</p>
+      <div class="perr" id="peErr"></div>
+    </div>
+    <div class="foot"><div class="btns"><button id="peCancel">취소</button><button class="ap" id="peSave">저장</button></div></div>
+  </div>
+</div>
+<input type="file" id="peFile" accept="image/*" hidden>
 <div class="toast" id="toast"></div>
 
 <script>
@@ -391,6 +526,59 @@ document.addEventListener("keydown", e => {
 let sx = null;
 $("track").addEventListener("touchstart", e => sx = e.touches[0].clientX, {passive:true});
 $("track").addEventListener("touchend", e => { if (sx===null) return; const dx = e.changedTouches[0].clientX - sx; if (Math.abs(dx) > 40) go(slide + (dx<0?1:-1)); sx = null; });
+// ---------- 프로필 편집 ----------
+if (C.canEdit) {
+  const E = { avatar: null, removeAvatar: false, hls: [] };
+  const blank = "data:image/gif;base64,R0lGODlhAQABAAAAACw=";
+  let pickFor = null;
+  const resize = (file, max) => new Promise((res, rej) => {
+    const img = new Image();
+    img.onload = () => { const s = Math.min(1, max / Math.max(img.width, img.height)); const cv = document.createElement("canvas");
+      cv.width = Math.round(img.width * s); cv.height = Math.round(img.height * s); cv.getContext("2d").drawImage(img, 0, 0, cv.width, cv.height);
+      res(cv.toDataURL("image/jpeg", 0.85)); URL.revokeObjectURL(img.src); };
+    img.onerror = () => rej(new Error("사진을 읽지 못했어요")); img.src = URL.createObjectURL(file); });
+  function drawHls(){
+    $("peHls").innerHTML = E.hls.map((h, i) => '<div class="row hlrow"><img class="circ" src="'+esc(h.data || h.url || blank)+'" alt="">'
+      + '<input type="text" maxlength="30" data-i="'+i+'" value="'+esc(h.label)+'" placeholder="이름">'
+      + '<button class="sm" data-pick="'+i+'">사진</button><button class="sm" data-del="'+i+'">삭제</button></div>').join("");
+    $("peAdd").style.display = E.hls.length >= 5 ? "none" : "inline-block";
+    $("peHls").querySelectorAll("input").forEach(el => el.oninput = () => E.hls[+el.dataset.i].label = el.value);
+    $("peHls").querySelectorAll("[data-pick]").forEach(b => b.onclick = () => { pickFor = +b.dataset.pick; $("peFile").click(); });
+    $("peHls").querySelectorAll("[data-del]").forEach(b => b.onclick = () => { E.hls.splice(+b.dataset.del, 1); drawHls(); });
+  }
+  function openEdit(){
+    const p = C.profile; E.avatar = null; E.removeAvatar = false;
+    E.hls = (p.highlights || []).map(h => ({ id: h.id || "", label: h.label || "", url: h.url || "", data: null }));
+    $("peAv").src = p.avatar || blank; $("peHandle").value = p.handle || ""; $("peName").value = p.name || ""; $("peBio").value = p.bio || "";
+    $("peErr").textContent = C.profileError ? "프로필 DB를 읽지 못했어요: " + C.profileError : "";
+    drawHls(); $("peov").classList.add("on");
+  }
+  $("editBtn").onclick = openEdit;
+  $("pex").onclick = $("peCancel").onclick = () => $("peov").classList.remove("on");
+  $("peAvPick").onclick = () => { pickFor = "avatar"; $("peFile").click(); };
+  $("peAvDel").onclick = () => { E.avatar = null; E.removeAvatar = true; $("peAv").src = blank; };
+  $("peAdd").onclick = () => { if (E.hls.length < 5) { E.hls.push({ id: "", label: "", url: "", data: null }); drawHls(); } };
+  $("peFile").onchange = async (ev) => {
+    const f = ev.target.files[0]; ev.target.value = ""; if (!f) return;
+    try { const d = await resize(f, pickFor === "avatar" ? 400 : 320);
+      if (pickFor === "avatar") { E.avatar = d; E.removeAvatar = false; $("peAv").src = d; } else if (E.hls[pickFor]) { E.hls[pickFor].data = d; drawHls(); }
+    } catch (e) { toast(e.message); }
+  };
+  $("peSave").onclick = async () => {
+    const btn = $("peSave"); btn.disabled = true; btn.textContent = "저장 중…"; $("peErr").textContent = "";
+    let h = $("peHandle").value.trim(); if (h && !h.startsWith("@")) h = "@" + h;
+    const payload = { action: "profile", handle: h, name: $("peName").value.trim(), bio: $("peBio").value,
+      avatar: E.avatar, removeAvatar: E.removeAvatar,
+      highlights: E.hls.filter(x => x.label.trim() || x.data || x.url).map(x => ({ id: x.id, label: x.label.trim(), image: x.data })) };
+    try {
+      const r = await fetch(location.pathname + "?key=" + encodeURIComponent(C.key), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok || !j.ok) throw new Error(j.error || "저장하지 못했어요");
+      toast("저장했어요. 새로고침할게요"); setTimeout(() => location.reload(), 700);
+    } catch (e) { $("peErr").textContent = e.message; btn.disabled = false; btn.textContent = "저장"; }
+  };
+}
+
 if (C.mode === "review") {
   $("ok").onclick = () => send("approve");
   $("req").onclick = () => { $("main").style.display="none"; $("fb").classList.add("on"); $("note").focus(); };
@@ -416,7 +604,9 @@ function hint(msg) {
   if (/is a page, not a database|not a database/i.test(m))
     return " → DATABASE_ID에 페이지 링크가 들어갔어요. 원본 DB를 전체 페이지로 열고 링크를 복사해주세요.";
   if (/insufficient permissions|not have access|restricted/i.test(m))
-    return " → 노션 연결의 '콘텐츠 업데이트'와 '댓글 삽입' 기능을 켜주세요.";
+    return " → 노션 연결의 '콘텐츠 업데이트', '콘텐츠 삽입', '댓글 삽입' 기능을 켜주세요.";
+  if (/위젯 프로필 DB/.test(m))
+    return " → 위젯 프로필 DB에 '구분'(선택: 프로필 / 하이라이트), '사진'(파일과 미디어), '계정명'·'소개'(텍스트), '순서'(숫자) 속성을 만들어주세요.";
   if (/is not a valid|option/i.test(m))
     return " → 노션 '피드백' 속성에 '승인'과 '수정 요청' 옵션을 미리 만들어주세요. (선택 유형을 쓰면 자동으로 만들어져요)";
   return "";
@@ -445,7 +635,8 @@ module.exports = async function handler(req, res) {
     res.setHeader("Content-Type", "application/json; charset=utf-8");
     if (!isReview) { res.statusCode = 403; return res.end(JSON.stringify({ ok: false, error: "승인 권한이 없는 링크예요." })); }
     try {
-      const out = await review(c, await readJson(req));
+      const body = await readJson(req);
+      const out = body.action === "profile" ? await saveProfile(c, body) : await review(c, body);
       return res.end(JSON.stringify(out));
     } catch (e) {
       res.statusCode = 400;
@@ -462,6 +653,16 @@ module.exports = async function handler(req, res) {
 
   if (!c.token || !c.databaseId) {
     return res.end(render(c, [], "NOTION_TOKEN 또는 DATABASE_ID 환경 변수가 비어 있어요.", mode, key));
+  }
+  if (c.profileDbId) {
+    try {
+      const p = await loadProfile(c);
+      if (p.name) c.name = p.name;
+      if (p.handle) c.handle = p.handle.startsWith("@") ? p.handle : "@" + p.handle;
+      if (p.bio !== undefined && p.rowId) c.bio = p.bio;
+      if (p.avatar) c.avatar = p.avatar;
+      if (p.rowId || p.highlights.length) c.hlList = p.highlights;
+    } catch (e) { c.profileError = e.message; }
   }
   try {
     const posts = await loadPosts(c);
